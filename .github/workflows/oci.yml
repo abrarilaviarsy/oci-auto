@@ -37,8 +37,13 @@ jobs:
             exit 0
           fi
 
+          AD_NAME=$(oci iam availability-domain list \
+            --compartment-id "${{ secrets.OCI_TENANCY }}" \
+            --query "data[0].name" --raw-output)
+          echo "Menggunakan Availability Domain: $AD_NAME"
+
           oci compute instance launch \
-            --availability-domain "PDpe:AP-BATAM-1-AD-1" \
+            --availability-domain "$AD_NAME" \
             --compartment-id "${{ secrets.OCI_TENANCY }}" \
             --shape "VM.Standard.A1.Flex" \
             --shape-config '{"ocpus": 1, "memoryInGBs": 6}' \
@@ -46,4 +51,4 @@ jobs:
             --image-id "${{ secrets.OCI_IMAGE_ID }}" \
             --subnet-id "${{ secrets.OCI_SUBNET_ID }}" \
             --assign-public-ip true \
-            --metadata "{\"ssh_authorized_keys\": \"${{ secrets.OCI_SSH_PUBLIC_KEY }}\"}"
+            --metadata "{\"ssh_authorized_keys\": \"${{ secrets.OCI_SSH_PUBLIC_KEY }}\"}" || true
