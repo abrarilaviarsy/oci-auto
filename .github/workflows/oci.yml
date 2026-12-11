@@ -5,13 +5,17 @@ on:
     - cron: '*/30 * * * *'
   workflow_dispatch:
 
+concurrency:
+  group: oci-launch-vm
+  cancel-in-progress: false
+
 jobs:
   launch-instance:
     runs-on: ubuntu-latest
     steps:
       - name: Setup OCI CLI & Config
         run: |
-          pip install oci-cli
+          pip install -q oci-cli
           mkdir -p ~/.oci
           printf "%s\nOCI_API_KEY\n" "${{ secrets.OCI_KEY_CONTENT }}" > ~/.oci/oci_api_key.pem
           chmod 600 ~/.oci/oci_api_key.pem
@@ -27,23 +31,29 @@ jobs:
 
       - name: Launch Ampere A1 Instance
         run: |
+          # Jeda acak 1-30 detik agar tidak menabrak burst limit API di menit yang sama
+          sleep $((RANDOM % 30 + 1))
+
+          # Cek semua VM aktif/sedang dibuat (bukan hanya RUNNING)
           EXISTING=$(oci compute instance list \
             --compartment-id "${{ secrets.OCI_TENANCY }}" \
-            --lifecycle-state RUNNING \
-            --query "length(data)" || echo "0")
-          
+            --query "length(data[?\"lifecycle-state\"!='TERMINATED' && \"lifecycle-state\"!='TERMINATING'])" \
+            --raw-output || echo "0")
+
           if [ "${EXISTING:-0}" -gt 0 ]; then
-            echo "VM sudah aktif! Tidak perlu membuat lagi."
+            echo "VM sudah ada (RUNNING/PROVISIONING/STOPPED). Tidak perlu membuat lagi."
             exit 0
           fi
 
           AD_NAME=$(oci iam availability-domain list \
             --compartment-id "${{ secrets.OCI_TENANCY }}" \
             --query "data[0].name" --raw-output)
+          sleep 2
 
           SUBNET_ID=$(oci network subnet list \
             --compartment-id "${{ secrets.OCI_TENANCY }}" \
             --query "data[0].id" --raw-output)
+          sleep 2
 
           IMAGE_ID=$(oci compute image list \
             --compartment-id "${{ secrets.OCI_TENANCY }}" \
@@ -51,10 +61,11 @@ jobs:
             --operating-system-version "24.04" \
             --shape "VM.Standard.A1.Flex" \
             --query "data[0].id" --raw-output)
+          sleep 3
 
           echo "AD: $AD_NAME | Subnet: $SUBNET_ID | Image: $IMAGE_ID"
 
-          oci compute instance launch \
+          OUTPUT=$(oci compute instance launch \
             --availability-domain "$AD_NAME" \
             --compartment-id "${{ secrets.OCI_TENANCY }}" \
             --shape "VM.Standard.A1.Flex" \
@@ -63,4 +74,12 @@ jobs:
             --image-id "$IMAGE_ID" \
             --subnet-id "$SUBNET_ID" \
             --assign-public-ip true \
-            --metadata "{\"ssh_authorized_keys\": \"${{ secrets.OCI_SSH_PUBLIC_KEY }}\"}" || true
+            --metadata "{\"ssh_authorized_keys\": \"${{ secrets.OCI_SSH_PUBLIC_KEY }}\"}" 2>&1) || true
+
+          if echo "$OUTPUT" | grep -q "TooManyRequests"; then
+            echo "Kena rate limit OCI (429). Akan dicoba lagi di jadwal berikutnya."
+          elif echo "$OUTPUT" | grep -q "Out of host capacity"; then
+            echo "Kapasitas Ampere A1 penuh. Akan dicoba lagi di jadwal berikutnya."
+          else
+            echo "$OUTPUT"
+          fi
