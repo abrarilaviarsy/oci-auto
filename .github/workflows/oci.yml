@@ -15,6 +15,8 @@ jobs:
     steps:
       - name: Setup OCI CLI & Config
         run: |
+          set -e
+          echo "[$(date -u '+%Y-%m-%d %H:%M:%S UTC')] Menginstal oci-cli dan menyiapkan konfigurasi..."
           pip install -q oci-cli
           mkdir -p ~/.oci
           printf "%s\nOCI_API_KEY\n" "${{ secrets.OCI_KEY_CONTENT }}" > ~/.oci/oci_api_key.pem
@@ -31,17 +33,29 @@ jobs:
 
       - name: Launch Ampere A1 Instance
         run: |
-          # Jeda acak 1-30 detik agar tidak menabrak burst limit API di menit yang sama
-          sleep $((RANDOM % 30 + 1))
+          JITTER=$((RANDOM % 30 + 1))
+          echo "[$(date -u '+%Y-%m-%d %H:%M:%S UTC')] Menunggu jeda acak ${JITTER} detik..."
+          sleep "$JITTER"
 
-          # Cek semua VM aktif/sedang dibuat (bukan hanya RUNNING)
+          echo "[$(date -u '+%Y-%m-%d %H:%M:%S UTC')] Mengecek VM yang sudah ada di compartment..."
+          set +e
           EXISTING=$(oci compute instance list \
             --compartment-id "${{ secrets.OCI_TENANCY }}" \
             --query "length(data[?\"lifecycle-state\"!='TERMINATED' && \"lifecycle-state\"!='TERMINATING'])" \
-            --raw-output || echo "0")
+            --raw-output 2>&1)
+          LIST_RC=$?
+          set -e
+
+          if [ "$LIST_RC" -ne 0 ]; then
+            echo "[$(date -u '+%Y-%m-%d %H:%M:%S UTC')] Gagal mengecek daftar VM (exit code: $LIST_RC). Respons lengkap:"
+            echo "----------------------------------------"
+            echo "$EXISTING"
+            echo "----------------------------------------"
+            exit 0
+          fi
 
           if [ "${EXISTING:-0}" -gt 0 ]; then
-            echo "VM sudah ada (RUNNING/PROVISIONING/STOPPED). Tidak perlu membuat lagi."
+            echo "[$(date -u '+%Y-%m-%d %H:%M:%S UTC')] VM sudah ada (${EXISTING} instance aktif/provisioning/stopped). Melewati pembuatan VM."
             exit 0
           fi
 
@@ -63,9 +77,11 @@ jobs:
             --query "data[0].id" --raw-output)
           sleep 3
 
-          echo "AD: $AD_NAME | Subnet: $SUBNET_ID | Image: $IMAGE_ID"
+          echo "[$(date -u '+%Y-%m-%d %H:%M:%S UTC')] AD: $AD_NAME | Subnet: $SUBNET_ID | Image: $IMAGE_ID"
+          echo "[$(date -u '+%Y-%m-%d %H:%M:%S UTC')] Mengirim request launch_instance..."
 
-          OUTPUT=$(oci compute instance launch \
+          set +e
+          LAUNCH_OUTPUT=$(oci compute instance launch \
             --availability-domain "$AD_NAME" \
             --compartment-id "${{ secrets.OCI_TENANCY }}" \
             --shape "VM.Standard.A1.Flex" \
@@ -74,12 +90,26 @@ jobs:
             --image-id "$IMAGE_ID" \
             --subnet-id "$SUBNET_ID" \
             --assign-public-ip true \
-            --metadata "{\"ssh_authorized_keys\": \"${{ secrets.OCI_SSH_PUBLIC_KEY }}\"}" 2>&1) || true
+            --metadata "{\"ssh_authorized_keys\": \"${{ secrets.OCI_SSH_PUBLIC_KEY }}\"}" 2>&1)
+          LAUNCH_RC=$?
+          set -e
 
-          if echo "$OUTPUT" | grep -q "TooManyRequests"; then
-            echo "Kena rate limit OCI (429). Akan dicoba lagi di jadwal berikutnya."
-          elif echo "$OUTPUT" | grep -q "Out of host capacity"; then
-            echo "Kapasitas Ampere A1 penuh. Akan dicoba lagi di jadwal berikutnya."
+          echo "[$(date -u '+%Y-%m-%d %H:%M:%S UTC')] Selesai memanggil launch_instance (exit code: $LAUNCH_RC)."
+
+          if echo "$LAUNCH_OUTPUT" | grep -qE "TooManyRequests|429"; then
+            echo "=== DETAIL LENGKAP ERROR 429 (TooManyRequests) ==="
+            echo "$LAUNCH_OUTPUT"
+            echo "================================================"
+          elif echo "$LAUNCH_OUTPUT" | grep -qi "Out of host capacity"; then
+            echo "=== DETAIL LENGKAP ERROR OUT OF HOST CAPACITY ==="
+            echo "$LAUNCH_OUTPUT"
+            echo "================================================"
+          elif [ "$LAUNCH_RC" -ne 0 ]; then
+            echo "=== DETAIL LENGKAP ERROR LAIN (EXIT CODE $LAUNCH_RC) ==="
+            echo "$LAUNCH_OUTPUT"
+            echo "====================================================="
           else
-            echo "$OUTPUT"
+            echo "=== BERHASIL MEMBUAT INSTANCE ==="
+            echo "$LAUNCH_OUTPUT"
+            echo "================================"
           fi
